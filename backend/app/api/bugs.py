@@ -46,7 +46,7 @@ def _trigger_analysis(background_tasks: BackgroundTasks, db: Session, bug_id: in
         except Exception:
             pass  # Analysis failures never block submission
     else:
-        background_tasks.add_task(run_analysis_background, db, bug_id)
+        background_tasks.add_task(run_analysis_background, db.get_bind(), bug_id)
 
 
 @router.post("/bugs", response_model=BugOut, status_code=status.HTTP_201_CREATED)

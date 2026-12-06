@@ -3,15 +3,17 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.database.session import get_db
 from app.models.bug import BugReport
 from app.models.diagnosis import Diagnosis
 from app.schemas.bug import BugCreate, BugOut
 from app.schemas.diagnosis import DiagnoseRequest, DiagnosisOut, SampleBugOut
+from app.services.analysis_service import run_analysis_background, run_analysis_sync
 from app.services.gemini import diagnose_bug_with_gemini
 from app.services.submission import (
     SubmissionError,
@@ -172,10 +174,11 @@ def get_bug_diagnosis(bug_id: int, db: Session = Depends(get_db)) -> DiagnosisOu
 @router.post("/diagnose", response_model=dict[str, Any], status_code=status.HTTP_201_CREATED)
 async def submit_and_diagnose(
     payload: BugCreate,
+    background_tasks: BackgroundTasks,
     x_gemini_api_key: Annotated[str | None, Header()] = None,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Convenience endpoint: create a bug report and diagnose it immediately."""
+    """Convenience endpoint: create a bug report, run multi-agent analysis, and diagnose it."""
     validated = validate_bug_payload(payload.model_dump())
     try:
         bug = create_bug_record(db, validated, source_type="paste")
@@ -200,6 +203,17 @@ async def submit_and_diagnose(
     db.commit()
     db.refresh(bug)
     db.refresh(diagnosis)
+
+    # Also trigger the LangGraph orchestration pipeline so BugContext (Triage, Log Analysis, Root Cause) is persisted
+    settings = get_settings()
+    if settings.ANALYSIS_ON_SUBMIT:
+        if settings.ANALYSIS_EXECUTION == "inline":
+            try:
+                run_analysis_sync(db, bug.bug_id)
+            except Exception:
+                pass
+        else:
+            background_tasks.add_task(run_analysis_background, db.get_bind(), bug.bug_id)
 
     return {
         "bug": BugOut.model_validate(bug).model_dump(),
