@@ -15,14 +15,27 @@ def _make_chunk_id(defect_id: str, chunk_type: str, idx: int) -> str:
     return f"{defect_id}::{chunk_type}::{idx}"
 
 
+def _extract_error_pattern(defect: HistoricalDefect) -> str:
+    trace = (defect.stack_trace or "").strip()
+    if trace:
+        lines = [line.strip() for line in trace.splitlines() if line.strip()]
+        if lines:
+            return lines[0][:200]
+    return defect.summary[:200]
+
+
 def _sanitize_metadata(defect: HistoricalDefect, **extra: Any) -> dict[str, Any]:
     metadata: dict[str, Any] = {
+        "defect_id": defect.defect_id,
+        "summary": defect.summary,
         "project": defect.project,
         "component": defect.component or "",
         "severity": defect.severity,
         "priority": defect.priority,
         "status": defect.status,
         "resolution": defect.resolution,
+        "resolution_text": defect.resolution_text or "",
+        "error_pattern": _extract_error_pattern(defect),
         "has_stack_trace": bool(defect.has_stack_trace),
         "source_url": defect.source_url or "",
         "created_year": defect.created_at.year if defect.created_at else 0,
@@ -102,7 +115,7 @@ def chunk_stack_trace(defect: HistoricalDefect) -> list[dict[str, Any]]:
     for line in lines[1:]:
         if "Caused by:" in line or "caused by:" in line:
             cause_lines.append(line)
-        elif line.startswith("at ") or "" in line:
+        else:
             exception_lines.append(line)
     text = "\n".join(exception_lines + cause_lines)
     return [{
