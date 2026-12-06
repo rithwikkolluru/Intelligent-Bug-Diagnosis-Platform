@@ -8,7 +8,10 @@ from typing import Annotated, Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.base import AgentInput
+from app.agents.duplicate_detection.agent import DuplicateDetectionAgent
 from app.agents.log_analysis.agent import LogAnalysisAgent
+from app.agents.remediation.agent import RemediationAgent
+from app.agents.root_cause.agent import RootCauseAgent
 from app.agents.triage.agent import TriageAgent
 from app.core.config import get_settings
 from app.schemas.bug_context import AgentRunRecord, BugContext, BugSnapshot, build_derived_facts
@@ -27,14 +30,20 @@ def _last(a: Any, b: Any) -> Any:
 # Graph State — Annotated reducers for fields touched by parallel branches
 # ---------------------------------------------------------------------------
 class AnalysisState(TypedDict):
-    agent_input: AgentInput                              # written once by validate_input
-    bug_snapshot: dict[str, Any]                        # written once at graph entry
-    triage_result: Annotated[dict[str, Any] | None, _last]   # written by triage branch
-    triage_run: Annotated[dict[str, Any] | None, _last]       # written by triage branch
-    log_result: Annotated[dict[str, Any] | None, _last]       # written by log branch
-    log_run: Annotated[dict[str, Any] | None, _last]          # written by log branch
-    errors: Annotated[list[dict[str, str]], add]        # merged from both branches
-    warnings: Annotated[list[str], add]                 # merged from both branches
+    agent_input: AgentInput                                    # written once by validate_input
+    bug_snapshot: dict[str, Any]                              # written once at graph entry
+    triage_result: Annotated[dict[str, Any] | None, _last]     # written by triage branch
+    triage_run: Annotated[dict[str, Any] | None, _last]        # written by triage branch
+    log_result: Annotated[dict[str, Any] | None, _last]        # written by log branch
+    log_run: Annotated[dict[str, Any] | None, _last]           # written by log branch
+    root_cause_result: Annotated[dict[str, Any] | None, _last] # written by root_cause node
+    root_cause_run: Annotated[dict[str, Any] | None, _last]    # written by root_cause node
+    duplicate_result: Annotated[dict[str, Any] | None, _last]  # written by duplicate_detection node
+    duplicate_run: Annotated[dict[str, Any] | None, _last]     # written by duplicate_detection node
+    remediation_result: Annotated[dict[str, Any] | None, _last] # written by remediation node
+    remediation_run: Annotated[dict[str, Any] | None, _last]    # written by remediation node
+    errors: Annotated[list[dict[str, str]], add]               # merged from branches
+    warnings: Annotated[list[str], add]                        # merged from branches
 
 
 # ---------------------------------------------------------------------------
@@ -132,25 +141,31 @@ def log_analysis_node(state: AnalysisState) -> dict:
             "duration_ms": result.duration_ms,
             "provenance": result.provenance,
         }
-        warnings = list(state.get("warnings", [])) + result.warnings
-        return {**state, "log_result": log_dict, "log_run": run, "warnings": warnings}
+        warnings = list(result.warnings)
+        return {"log_result": log_dict, "log_run": run, "warnings": warnings, "errors": []}
     except Exception as exc:
         logger.warning("Log analysis node raised unexpectedly: %s", exc)
         duration_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
-            **state,
             "log_result": None,
             "log_run": {"agent_name": "log_analysis", "status": "failed", "error_code": "AGENT_FAILED", "duration_ms": duration_ms, "provenance": {}},
+            "warnings": [],
+            "errors": [],
         }
 
 
 # ---------------------------------------------------------------------------
 # Node: triage_after_log_node (ANALYSIS_TRIAGE_AFTER_LOG=True mode)
 # ---------------------------------------------------------------------------
-def triage_after_log_node(state: AnalysisState) -> AnalysisState:
+def triage_after_log_node(state: AnalysisState) -> dict:
     """Triage that receives log analysis output as optional context."""
     if any(e["code"] == "INVALID_INPUT" for e in state.get("errors", [])):
-        return {**state, "triage_result": None, "triage_run": {"status": "skipped", "error_code": "INVALID_INPUT", "duration_ms": 0}}
+        return {
+            "triage_result": None,
+            "triage_run": {"agent_name": "triage", "status": "skipped", "error_code": "INVALID_INPUT", "duration_ms": 0, "provenance": {}},
+            "warnings": [],
+            "errors": [],
+        }
 
     inp = state["agent_input"]
     log_result = state.get("log_result")
@@ -184,35 +199,229 @@ def triage_after_log_node(state: AnalysisState) -> AnalysisState:
             "duration_ms": result.duration_ms,
             "provenance": {**result.provenance, "log_enriched": True},
         }
-        warnings = list(state.get("warnings", [])) + result.warnings
-        return {**state, "triage_result": triage_dict, "triage_run": run, "warnings": warnings}
+        return {"triage_result": triage_dict, "triage_run": run, "warnings": list(result.warnings), "errors": []}
     except Exception as exc:
         logger.warning("Triage-after-log node raised unexpectedly: %s", exc)
         duration_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
-            **state,
             "triage_result": None,
             "triage_run": {"agent_name": "triage", "status": "failed", "error_code": "AGENT_FAILED", "duration_ms": duration_ms, "provenance": {}},
+            "warnings": [],
+            "errors": [],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Node: root_cause_node (M3.1 — runs after Triage and Log Analysis)
+# ---------------------------------------------------------------------------
+def root_cause_node(state: AnalysisState) -> dict:
+    """Generate RAG-grounded root cause hypotheses downstream of Triage and Log Analysis."""
+    if any(e["code"] == "INVALID_INPUT" for e in state.get("errors", [])):
+        return {
+            "root_cause_result": None,
+            "root_cause_run": {
+                "agent_name": "root_cause",
+                "status": "skipped",
+                "error_code": "INVALID_INPUT",
+                "duration_ms": 0,
+                "provenance": {},
+            },
+            "warnings": [],
+            "errors": [],
+        }
+
+    inp = state["agent_input"]
+    triage_dict = state.get("triage_result")
+    log_dict = state.get("log_result")
+
+    agent = RootCauseAgent()
+    t0 = time.perf_counter()
+
+    try:
+        result = agent.run(inp, triage_result=triage_dict, log_result=log_dict)
+        rc_dict = result.output.model_dump(mode="json") if result.output else None
+        run = {
+            "agent_name": "root_cause",
+            "status": result.status,
+            "error_code": result.error.get("code") if result.error else None,
+            "duration_ms": result.duration_ms,
+            "provenance": result.provenance,
+        }
+        return {
+            "root_cause_result": rc_dict,
+            "root_cause_run": run,
+            "warnings": list(result.warnings),
+            "errors": [],
+        }
+    except Exception as exc:
+        logger.warning("Root cause node raised unexpectedly: %s", exc)
+        duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "root_cause_result": None,
+            "root_cause_run": {
+                "agent_name": "root_cause",
+                "status": "failed",
+                "error_code": "AGENT_FAILED",
+                "duration_ms": duration_ms,
+                "provenance": {},
+            },
+            "warnings": [],
+            "errors": [],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Node: duplicate_detection_node (M3.2 — runs in parallel with root_cause)
+# ---------------------------------------------------------------------------
+def duplicate_detection_node(state: AnalysisState) -> dict:
+    """Detect duplicate/related historical and submitted bugs using RAG embeddings."""
+    if any(e["code"] == "INVALID_INPUT" for e in state.get("errors", [])):
+        return {
+            "duplicate_result": None,
+            "duplicate_run": {
+                "agent_name": "duplicate_detection",
+                "status": "skipped",
+                "error_code": "INVALID_INPUT",
+                "duration_ms": 0,
+                "provenance": {},
+            },
+            "warnings": [],
+            "errors": [],
+        }
+
+    inp = state["agent_input"]
+    triage_dict = state.get("triage_result")
+    log_dict = state.get("log_result")
+
+    agent = DuplicateDetectionAgent()
+    t0 = time.perf_counter()
+
+    try:
+        result = agent.run(inp, triage_result=triage_dict, log_result=log_dict)
+        dup_dict = result.output.model_dump(mode="json") if result.output else None
+        run = {
+            "agent_name": "duplicate_detection",
+            "status": result.status,
+            "error_code": result.error.get("code") if result.error else None,
+            "duration_ms": result.duration_ms,
+            "provenance": result.provenance,
+        }
+        return {
+            "duplicate_result": dup_dict,
+            "duplicate_run": run,
+            "warnings": list(result.warnings),
+            "errors": [],
+        }
+    except Exception as exc:
+        logger.warning("Duplicate detection node raised unexpectedly: %s", exc)
+        duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "duplicate_result": None,
+            "duplicate_run": {
+                "agent_name": "duplicate_detection",
+                "status": "failed",
+                "error_code": "AGENT_FAILED",
+                "duration_ms": duration_ms,
+                "provenance": {},
+            },
+            "warnings": [],
+            "errors": [],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Node: remediation_node (M3.3 — runs after Root Cause & Duplicate Detection)
+# ---------------------------------------------------------------------------
+def remediation_node(state: AnalysisState) -> dict:
+    """Synthesize all upstream agent outputs and historical fixes into actionable remediations."""
+    if any(e["code"] == "INVALID_INPUT" for e in state.get("errors", [])):
+        return {
+            "remediation_result": None,
+            "remediation_run": {
+                "agent_name": "remediation",
+                "status": "skipped",
+                "error_code": "INVALID_INPUT",
+                "duration_ms": 0,
+                "provenance": {},
+            },
+            "warnings": [],
+            "errors": [],
+        }
+
+    inp = state["agent_input"]
+    triage_dict = state.get("triage_result")
+    log_dict = state.get("log_result")
+    rc_dict = state.get("root_cause_result")
+    dup_dict = state.get("duplicate_result")
+
+    agent = RemediationAgent()
+    t0 = time.perf_counter()
+
+    try:
+        result = agent.run(
+            inp,
+            triage_result=triage_dict,
+            log_result=log_dict,
+            root_cause_result=rc_dict,
+            duplicate_result=dup_dict,
+        )
+        rem_dict = result.output.model_dump(mode="json") if result.output else None
+        run = {
+            "agent_name": "remediation",
+            "status": result.status,
+            "error_code": result.error.get("code") if result.error else None,
+            "duration_ms": result.duration_ms,
+            "provenance": result.provenance,
+        }
+        return {
+            "remediation_result": rem_dict,
+            "remediation_run": run,
+            "warnings": list(result.warnings),
+            "errors": [],
+        }
+    except Exception as exc:
+        logger.warning("Remediation node raised unexpectedly: %s", exc)
+        duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "remediation_result": None,
+            "remediation_run": {
+                "agent_name": "remediation",
+                "status": "failed",
+                "error_code": "AGENT_FAILED",
+                "duration_ms": duration_ms,
+                "provenance": {},
+            },
+            "warnings": [],
+            "errors": [],
         }
 
 
 # ---------------------------------------------------------------------------
 # Node: merge_context_node
 # ---------------------------------------------------------------------------
-def merge_context_node(state: AnalysisState) -> AnalysisState:
-    """Combine triage + log results into final BugContext."""
+def merge_context_node(state: AnalysisState) -> dict:
+    """Combine triage + log + root cause + duplicate detection + remediation results into final BugContext."""
     triage_run = state.get("triage_run") or {}
     log_run = state.get("log_run") or {}
+    root_cause_run = state.get("root_cause_run") or {}
+    duplicate_run = state.get("duplicate_run") or {}
+    remediation_run = state.get("remediation_run") or {}
 
     triage_ok = triage_run.get("status") in ("ok", "partial")
 
-    errors = list(state.get("errors", []))
+    new_errors: list[dict[str, str]] = []
     if not triage_ok and triage_run.get("status") == "failed":
-        errors.append({"code": "AGENT_FAILED", "message": "Triage agent failed; rule baseline may be unavailable."})
+        new_errors.append({"code": "AGENT_FAILED", "message": "Triage agent failed; rule baseline may be unavailable."})
     if log_run.get("status") == "failed":
-        errors.append({"code": "AGENT_FAILED", "message": "Log analysis agent failed."})
+        new_errors.append({"code": "AGENT_FAILED", "message": "Log analysis agent failed."})
+    if root_cause_run.get("status") == "failed":
+        new_errors.append({"code": "AGENT_FAILED", "message": "Root cause agent failed."})
+    if duplicate_run.get("status") == "failed":
+        new_errors.append({"code": "AGENT_FAILED", "message": "Duplicate detection agent failed."})
+    if remediation_run.get("status") == "failed":
+        new_errors.append({"code": "AGENT_FAILED", "message": "Remediation agent failed."})
 
-    return {**state, "errors": errors}
+    return {"errors": new_errors, "warnings": []}
 
 
 # ---------------------------------------------------------------------------
@@ -223,22 +432,31 @@ def _build_graph(triage_after_log: bool = False) -> Any:
     graph.add_node("validate_input", validate_input_node)
     graph.add_node("log_analysis", log_analysis_node)
     graph.add_node("triage", triage_node if not triage_after_log else triage_after_log_node)
+    graph.add_node("root_cause", root_cause_node)
+    graph.add_node("duplicate_detection", duplicate_detection_node)
+    graph.add_node("remediation", remediation_node)
     graph.add_node("merge_context", merge_context_node)
 
     graph.add_edge(START, "validate_input")
 
     if triage_after_log:
-        # Sequential: log -> triage -> merge
+        # Sequential triage/log -> parallel (root_cause | duplicate_detection) -> remediation -> merge
         graph.add_edge("validate_input", "log_analysis")
         graph.add_edge("log_analysis", "triage")
-        graph.add_edge("triage", "merge_context")
+        graph.add_edge("triage", "root_cause")
+        graph.add_edge("triage", "duplicate_detection")
     else:
-        # Parallel: validate -> (log | triage) -> merge
+        # Parallel (log | triage) -> parallel (root_cause | duplicate_detection) -> remediation -> merge
         graph.add_edge("validate_input", "log_analysis")
         graph.add_edge("validate_input", "triage")
-        graph.add_edge("log_analysis", "merge_context")
-        graph.add_edge("triage", "merge_context")
+        graph.add_edge("log_analysis", "root_cause")
+        graph.add_edge("triage", "root_cause")
+        graph.add_edge("log_analysis", "duplicate_detection")
+        graph.add_edge("triage", "duplicate_detection")
 
+    graph.add_edge("root_cause", "remediation")
+    graph.add_edge("duplicate_detection", "remediation")
+    graph.add_edge("remediation", "merge_context")
     graph.add_edge("merge_context", END)
     return graph.compile()
 
@@ -268,6 +486,12 @@ def run_analysis(
         "triage_run": None,
         "log_result": None,
         "log_run": None,
+        "root_cause_result": None,
+        "root_cause_run": None,
+        "duplicate_result": None,
+        "duplicate_run": None,
+        "remediation_result": None,
+        "remediation_run": None,
         "errors": [],
         "warnings": [],
     }
@@ -292,6 +516,9 @@ def run_analysis(
     # We get serialized dicts back from the graph; re-hydrate enough for derived facts
     triage_dict = final_state.get("triage_result")
     log_dict = final_state.get("log_result")
+    root_cause_dict = final_state.get("root_cause_result")
+    duplicate_dict = final_state.get("duplicate_result")
+    remediation_dict = final_state.get("remediation_result")
 
     class _SimpleObj:
         pass
@@ -339,9 +566,12 @@ def run_analysis(
 
     triage_run = final_state.get("triage_run") or {}
     log_run = final_state.get("log_run") or {}
+    root_cause_run = final_state.get("root_cause_run") or {}
+    duplicate_run = final_state.get("duplicate_run") or {}
+    remediation_run = final_state.get("remediation_run") or {}
 
     agent_runs = []
-    for run_dict in [triage_run, log_run]:
+    for run_dict in [triage_run, log_run, root_cause_run, duplicate_run, remediation_run]:
         if run_dict:
             agent_runs.append(AgentRunRecord(
                 agent_name=run_dict.get("agent_name", "unknown"),
@@ -353,9 +583,12 @@ def run_analysis(
 
     triage_ok = triage_run.get("status") in ("ok", "partial")
     log_ok = log_run.get("status") in ("ok", "partial", "skipped")
-    if triage_ok and log_ok:
+    rc_ok = root_cause_run.get("status") in ("ok", "partial", "skipped")
+    dup_ok = duplicate_run.get("status") in ("ok", "partial", "skipped")
+    rem_ok = remediation_run.get("status") in ("ok", "partial", "skipped")
+    if triage_ok and log_ok and rc_ok and dup_ok and rem_ok:
         analysis_status = "complete"
-    elif triage_ok or log_ok:
+    elif triage_ok or log_ok or rc_ok or dup_ok or rem_ok:
         analysis_status = "partial"
     else:
         analysis_status = "failed"
@@ -371,6 +604,9 @@ def run_analysis(
         bug=bug_snapshot,
         triage=triage_dict,
         log_analysis=log_dict,
+        root_cause=root_cause_dict,
+        duplicate_detection=duplicate_dict,
+        remediation=remediation_dict,
         derived=derived,
         analysis_status=analysis_status,
         agent_runs=agent_runs,
