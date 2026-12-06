@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+from typing import Any
 
 import numpy as np
 
 from app.rag.config import get_settings
+
+
+_ST_MODEL_CACHE: dict[tuple[str, str], Any] = {}
 
 
 class EmbeddingModel:
@@ -13,11 +17,16 @@ class EmbeddingModel:
         self.model_name = model_name or get_settings().model_name
         self.device = device or ("mps" if os.getenv("PYTORCH_MPS_AVAILABLE") == "1" else "cpu")
         self.model = None
-        try:
-            from sentence_transformers import SentenceTransformer
-            self.model = SentenceTransformer(self.model_name, device=self.device)
-        except Exception:
-            self.model = None
+        cache_key = (self.model_name, self.device)
+        if cache_key in _ST_MODEL_CACHE:
+            self.model = _ST_MODEL_CACHE[cache_key]
+        else:
+            try:
+                from sentence_transformers import SentenceTransformer
+                self.model = SentenceTransformer(self.model_name, device=self.device)
+                _ST_MODEL_CACHE[cache_key] = self.model
+            except Exception:
+                self.model = None
         self.cache_dir = get_settings().project_root / "data" / "processed" / "embeddings"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
