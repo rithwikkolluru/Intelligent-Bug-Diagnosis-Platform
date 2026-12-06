@@ -135,6 +135,25 @@ def _parse_comments(raw: Any) -> list[dict[str, Any]]:
     return [{"author_role_or_id": "unknown", "text": str(raw).strip(), "timestamp": None}]
 
 
+def _extract_resolution_text(raw: dict[str, Any], comments: list[dict[str, Any]]) -> str | None:
+    explicit = raw.get("resolution_text") or raw.get("fix_note") or raw.get("resolution_note")
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip()
+    if comments:
+        # Prefer comments from committers/fixers/reviewers/analysts/developers, otherwise last informative comment
+        preferred_roles = ("committer", "fixer", "developer", "dev_lead", "reviewer", "analyst", "modular_lead", "css_lead")
+        for comment in reversed(comments):
+            role = str(comment.get("author_role_or_id") or "").lower()
+            text = str(comment.get("text") or "").strip()
+            if text and any(r in role for r in preferred_roles):
+                return text
+        for comment in reversed(comments):
+            text = str(comment.get("text") or "").strip()
+            if text:
+                return text
+    return None
+
+
 def standardise_records(records: list[dict[str, Any]]) -> list[HistoricalDefect]:
     defects: list[HistoricalDefect] = []
     seen: set[str] = set()
@@ -146,6 +165,10 @@ def standardise_records(records: list[dict[str, Any]]) -> list[HistoricalDefect]
         stack_trace = raw.get("stack_trace") or raw.get("trace") or raw.get("stacktrace")
         if stack_trace is not None:
             stack_trace = str(stack_trace).strip() or None
+        raw_comp = raw.get("component") or raw.get("product")
+        component = str(raw_comp).strip() if raw_comp is not None and str(raw_comp).strip() else None
+        comments = _parse_comments(raw.get("comments") or raw.get("comment") or [])
+        resolution_text = _extract_resolution_text(raw, comments)
         defect_id = f"{project}-{original_id}"
         if defect_id in seen:
             continue
@@ -154,25 +177,21 @@ def standardise_records(records: list[dict[str, Any]]) -> list[HistoricalDefect]
             defect_id=defect_id,
             original_id=str(original_id),
             project=project,
-            component=str(raw.get("component") or raw.get("product") or None),
+            component=component,
             summary=summary or "Untitled defect",
             description=description or summary or "No description available.",
             stack_trace=stack_trace,
-            comments=_parse_comments(raw.get("comments") or raw.get("comment") or []),
+            comments=comments,
             severity=str(raw.get("severity") or raw.get("priority_level") or "unknown"),
             priority=str(raw.get("priority") or raw.get("importance") or "unknown"),
             status=str(raw.get("status") or "unknown"),
             resolution=str(raw.get("resolution") or raw.get("resolution_status") or "unknown"),
-            resolution_text=str(raw.get("resolution_text") or raw.get("fix_note") or raw.get("resolution_note") or None),
+            resolution_text=resolution_text,
             duplicate_of=raw.get("duplicate_of") or raw.get("duplicate") or None,
             created_at=raw.get("created_at") if isinstance(raw.get("created_at"), datetime) else None,
             resolved_at=raw.get("resolved_at") if isinstance(raw.get("resolved_at"), datetime) else None,
             source_url=raw.get("source_url") or raw.get("url") or None,
             has_stack_trace=bool(stack_trace),
         )
-        defect.severity = str(raw.get("severity") or "unknown").lower() if raw.get("severity") else "unknown"
-        defect.priority = str(raw.get("priority") or "unknown").lower() if raw.get("priority") else "unknown"
-        defect.status = str(raw.get("status") or "unknown").lower() if raw.get("status") else "unknown"
-        defect.resolution = str(raw.get("resolution") or "unknown").lower() if raw.get("resolution") else "unknown"
         defects.append(defect)
     return defects
