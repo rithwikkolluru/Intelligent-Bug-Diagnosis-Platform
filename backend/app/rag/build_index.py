@@ -58,6 +58,8 @@ def run_pipeline(sample_size: int | None = None, *, full: bool = False, model: s
     embed_elapsed = perf_counter() - chunk_elapsed - start
 
     indexer = Indexer(collection_name=settings.collection_name, chroma_path=settings.chroma_path)
+    if rebuild:
+        indexer.reset_collection()
     indexer.upsert(chunks, embeddings)
     total_elapsed = perf_counter() - start
 

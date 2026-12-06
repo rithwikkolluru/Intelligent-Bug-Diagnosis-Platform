@@ -32,6 +32,17 @@ class Indexer:
         except Exception:
             self.collection = None
 
+    def reset_collection(self) -> None:
+        if self.collection is None:
+            return
+        try:
+            import chromadb
+            client = chromadb.PersistentClient(path=str(self.chroma_path))
+            client.delete_collection(name=self.collection_name)
+            self.collection = client.get_or_create_collection(name=self.collection_name, metadata={"hnsw:space": "cosine"})
+        except Exception:
+            pass
+
     def upsert(self, chunks: list[dict[str, Any]], embeddings: list[list[float]]) -> list[str]:
         if self.collection is None:
             return []
