@@ -15,6 +15,9 @@ from app.llm.exceptions import LLMUnavailableError
 logger = logging.getLogger(__name__)
 
 
+_UNSET: Any = object()
+
+
 class TriageAgent(BaseAgent[TriageResult]):
     """
     Intelligent Defect Triage Agent.
@@ -27,7 +30,7 @@ class TriageAgent(BaseAgent[TriageResult]):
 
     def __init__(
         self,
-        llm_client: LLMClient | None = None,
+        llm_client: Any = _UNSET,
         use_retrieval: bool | None = None,
     ) -> None:
         self._llm_client = llm_client
@@ -38,7 +41,9 @@ class TriageAgent(BaseAgent[TriageResult]):
         )
 
     def _get_client(self) -> LLMClient | None:
-        if self._llm_client is not None:
+        if self._llm_client is None:
+            return None
+        if self._llm_client is not _UNSET:
             return self._llm_client
         provider = getattr(settings, "LLM_PROVIDER", "none") or "none"
         if provider.lower().strip() in ("none", ""):
