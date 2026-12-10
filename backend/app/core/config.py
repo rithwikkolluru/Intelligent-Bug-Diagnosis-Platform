@@ -37,7 +37,12 @@ class Settings(BaseSettings):
     ANALYSIS_EXECUTION: str = "background"  # "background" | "inline"
     ANALYSIS_TRIAGE_AFTER_LOG: bool = False  # Run triage after log analysis to pass log output
     ANALYSIS_MAX_CONCURRENT: int = 4       # Max concurrent analysis jobs
-    PIPELINE_VERSION: str = "2.0.0"        # Bumped with each major orchestration change
+    PIPELINE_VERSION: str = "3.2.0"        # Bumped with each major orchestration change
+
+    # M3.2 Duplicate Detection thresholds
+    DUPLICATE_THRESHOLD: float = 0.85
+    RELATED_THRESHOLD: float = 0.60
+    DUPLICATE_TOP_K: int = 5
 
     model_config = SettingsConfigDict(
         env_file=str(Path(__file__).resolve().parents[3] / ".env"),
